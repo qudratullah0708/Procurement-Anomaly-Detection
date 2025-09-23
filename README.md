@@ -41,6 +41,12 @@ Start the API service:
 python api.py
 ```
 
+## API Service
+
+Run Frontend
+
+cd frontend
+
 The API will be available at http://localhost:8000
 
 ### API Endpoints
