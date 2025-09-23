@@ -3,7 +3,7 @@ import json
 from pprint import pprint
 
 # API endpoint
-API_URL = "http://localhost:8001/detect_enhanced"
+API_URL = "http://localhost:8000/detect"
 
 def test_risk_factors():
     """Test the risk factors feature with different procurement scenarios"""
@@ -110,7 +110,7 @@ def test_batch_upload():
     try:
         with open(csv_file, 'rb') as f:
             files = {'file': (csv_file, f, 'text/csv')}
-            response = requests.post("http://localhost:8001/upload_enhanced", files=files)
+            response = requests.post("http://localhost:8000/upload", files=files)
             response.raise_for_status()
             result = response.json()
             

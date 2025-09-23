@@ -1,4 +1,4 @@
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -7,26 +7,24 @@ import numpy as np
 import joblib
 import io
 import os
+import json
 import uvicorn
 
 app = FastAPI(
     title="Procurement Anomaly Detection API",
-    description="API for detecting anomalies in procurement data",
-    version="1.0.0"
+    description="API for detecting anomalies in procurement data using ensemble models",
+    version="2.0.0"
 )
 
 # Global variables to store model artifacts
-model = None
-scaler = None
-features = None
-
-# Global variables for score normalization
-GLOBAL_MIN_SCORE = None
-GLOBAL_MAX_SCORE = None
-
-# Global variables for feature statistics
-FEATURE_STATS = {}
-TRAINING_DATA_SAMPLE = None
+iso_forest = None
+lof = None
+ocsvm = None
+dbscan = None
+model_scaler = None
+model_features = None
+ensemble_weights = None
+anomaly_threshold = None
 
 class ProcurementRecord(BaseModel):
     """Schema for a single procurement record"""
@@ -37,7 +35,9 @@ class ProcurementRecord(BaseModel):
     tender_estimatedprice: Optional[float] = None
     tender_recordedbidscount: Optional[int] = None
     buyer_name: Optional[str] = None
+    buyer_id: Optional[str] = None
     bidder_name: Optional[str] = None
+    bidder_id: Optional[str] = None
     # Add other fields as needed, all optional
 
 class ProcurementData(BaseModel):
@@ -48,102 +48,126 @@ class AnomalyResult(BaseModel):
     """Schema for anomaly detection result"""
     tender_id: Optional[str] = None
     anomaly: bool
-    anomaly_score: float
-    raw_anomaly_score: Optional[float] = None
     risk_score: float
     risk_level: str
-    bidder_factor: Optional[float] = None
-    price_factor: Optional[float] = None
-    procedure_factor: Optional[float] = None
+    isolation_forest_score: float
+    lof_score: float
+    ocsvm_score: float
+    dbscan_score: float
+    ensemble_anomaly_score: float
+    composite_risk: Optional[float] = None
+    risk_factor_count: Optional[int] = None
+    risk_factors: Optional[List[str]] = None
+    
+class AnomalyResultWithDebug(AnomalyResult):
+    """Schema for anomaly detection result with debug info"""
+    _debug_features_available: Optional[int] = None
+    _debug_features_missing: Optional[int] = None
+    _debug_missing_feature_names: Optional[str] = None
+    _debug_price_deviation: Optional[float] = None
+    _debug_bidder_count_risk: Optional[float] = None
+    _debug_procedure_risk: Optional[float] = None
+    _debug_frequent_relationship: Optional[bool] = None
+    _debug_models_agreement: Optional[int] = None
 
 @app.on_event("startup")
-async def load_model():
-    """Load the trained model and related artifacts on startup"""
-    global model, scaler, features, GLOBAL_MIN_SCORE, GLOBAL_MAX_SCORE, FEATURE_STATS, TRAINING_DATA_SAMPLE
+async def load_models():
+    """Load all models and related artifacts on startup"""
+    global iso_forest, lof, ocsvm, dbscan, model_scaler, model_features, ensemble_weights, anomaly_threshold
     
-    model_path = 'output/isolation_forest_model.pkl'
-    scaler_path = 'output/scaler.pkl'
-    features_path = 'output/model_features.txt'
-    processed_data_path = 'output/processed_data_with_anomalies.csv'
+    # Define paths to model artifacts
+    iso_forest_path = 'output/isolation_forest.pkl'
+    lof_path = 'output/lof.pkl'
+    ocsvm_path = 'output/ocsvm.pkl'
+    scaler_path = 'output/model_scaler.pkl'
+    features_path = 'output/model_features.pkl'
+    weights_path = 'output/ensemble_weights.json'
     
-    if not os.path.exists(model_path) or not os.path.exists(scaler_path) or not os.path.exists(features_path):
-        raise Exception("Model artifacts not found. Please run analyze_dataset.py first.")
+    # Check if model artifacts exist
+    required_files = [iso_forest_path, lof_path, ocsvm_path, scaler_path, features_path, weights_path]
+    missing_files = [f for f in required_files if not os.path.exists(f)]
     
-    model = joblib.load(model_path)
-    scaler = joblib.load(scaler_path)
+    if missing_files:
+        print(f"Missing model artifacts: {missing_files}")
+        print("Please run data_preparation.py, then model_training.py to create the artifacts.")
+        raise Exception("No models available. Run data_preparation.py then model_training.py.")
     
-    with open(features_path, 'r') as f:
-        features = [line.strip() for line in f.readlines()]
+    # Load all models and artifacts
+    print("Loading models...")
+    iso_forest = joblib.load(iso_forest_path)
+    lof = joblib.load(lof_path)
+    ocsvm = joblib.load(ocsvm_path)
     
-    # Load global min/max scores and feature statistics from training data if available
-    if os.path.exists(processed_data_path):
-        try:
-            # Load a sample of the training data for feature statistics
-            training_data = pd.read_csv(processed_data_path)
-            
-            # Store global score range
-            GLOBAL_MIN_SCORE = float(training_data['anomaly_score'].min())
-            GLOBAL_MAX_SCORE = float(training_data['anomaly_score'].max())
-            print(f"Global score range loaded: [{GLOBAL_MIN_SCORE}, {GLOBAL_MAX_SCORE}]")
-            
-            # Calculate statistics for each feature for better defaults
-            for feature in features:
-                if feature in training_data.columns:
-                    FEATURE_STATS[feature] = {
-                        'mean': float(training_data[feature].mean()),
-                        'median': float(training_data[feature].median()),
-                        'min': float(training_data[feature].min()),
-                        'max': float(training_data[feature].max()),
-                        'std': float(training_data[feature].std())
-                    }
-            print(f"Feature statistics loaded for {len(FEATURE_STATS)} features")
-            
-            # Keep a small sample of training data for reference (first 100 rows)
-            TRAINING_DATA_SAMPLE = training_data.head(100)
-            
-        except Exception as e:
-            print(f"Warning: Could not load training data statistics: {str(e)}")
-            # Default fallback values
-            GLOBAL_MIN_SCORE = -0.2
-            GLOBAL_MAX_SCORE = 0.2
+    # DBSCAN doesn't need to be loaded since it's not used for prediction
+    # We'll use the saved scores for DBSCAN
+    
+    model_scaler = joblib.load(scaler_path)
+    model_features = joblib.load(features_path)
+    
+    with open(weights_path, 'r') as f:
+        ensemble_weights = json.load(f)
+    
+    # Load sample data to determine anomaly threshold
+    if os.path.exists('output/anomaly_results.csv'):
+        sample_data = pd.read_csv('output/anomaly_results.csv', usecols=['ensemble_anomaly_score'])
+        anomaly_threshold = np.percentile(sample_data['ensemble_anomaly_score'], 95)
     else:
-        # Default fallback values
-        GLOBAL_MIN_SCORE = -0.2
-        GLOBAL_MAX_SCORE = 0.2
+        anomaly_threshold = 0.8  # Default if no sample data available
     
-    print(f"Model loaded successfully. Using {len(features)} features.")
+    print(f"Models loaded successfully. Using {len(model_features)} features.")
+    print(f"Anomaly threshold set at {anomaly_threshold:.4f}")
 
 def engineer_features(data: pd.DataFrame) -> pd.DataFrame:
-    """Engineer features to match the training data"""
-    global FEATURE_STATS
+    """Engineer features for the model"""
     df = data.copy()
     
-    # Create engineered features based on comprehensive_analysis.py
-    # These match the features used in the model training
-    
-    # 1. Price ratio features
+    # 1. Price deviation features
     if 'tender_finalprice' in df.columns and 'tender_estimatedprice' in df.columns:
+        # Calculate price ratio (final/estimated)
         df['price_ratio'] = np.where(
             (df['tender_estimatedprice'] > 0) & (df['tender_finalprice'].notna()),
             df['tender_finalprice'] / df['tender_estimatedprice'],
             np.nan
         )
         
+        # Price difference (final - estimated)
         df['price_difference'] = df['tender_finalprice'] - df['tender_estimatedprice']
         
+        # Price difference percentage
         df['price_diff_percentage'] = np.where(
             df['tender_estimatedprice'] > 0,
             (df['price_difference'] / df['tender_estimatedprice']) * 100,
             np.nan
         )
-    
-    # 2. Competition indicators
+        
+        # Extreme price deviation flag
+        df['extreme_price_deviation'] = np.where(
+            abs(df['price_diff_percentage']) > 50,  # More than 50% deviation
+            1, 0
+        )
+        
+        # Suspiciously close to estimate flag (within 1%)
+        df['suspiciously_close_estimate'] = np.where(
+            abs(df['price_diff_percentage']) < 1,  # Less than 1% deviation
+            1, 0
+        )
+
+    # 2. Competition features
     if 'tender_recordedbidscount' in df.columns:
+        # Single bidder flag
         df['single_bidder'] = (df['tender_recordedbidscount'] == 1).astype(int)
+        
+        # Low competition flag (2 or fewer bidders)
         df['low_competition'] = (df['tender_recordedbidscount'] <= 2).astype(int)
+        
+        # High competition flag (5 or more bidders)
         df['high_competition'] = (df['tender_recordedbidscount'] >= 5).astype(int)
-    
-    # 3. Procedural risk encoding
+        
+        # Bidder count risk score (inverse relationship)
+        df['bidder_count_risk'] = 1.0 / np.maximum(df['tender_recordedbidscount'], 1)
+        df['bidder_count_risk'] = df['bidder_count_risk'].clip(upper=1.0)
+
+    # 3. Procedure type risk scoring
     if 'tender_proceduretype' in df.columns:
         procedure_risk_mapping = {
             'OPEN': 1,  # Lowest risk
@@ -156,251 +180,287 @@ def engineer_features(data: pd.DataFrame) -> pd.DataFrame:
         
         df['procedure_risk_score'] = df['tender_proceduretype'].map(procedure_risk_mapping)
         df['procedure_risk_score'] = df['procedure_risk_score'].fillna(2)  # Default to medium risk
-    else:
-        # Add procedure_risk_score if it's a required feature
-        if 'procedure_risk_score' in features:
-            if 'procedure_risk_score' in FEATURE_STATS:
-                df['procedure_risk_score'] = FEATURE_STATS['procedure_risk_score']['median']
-            else:
-                df['procedure_risk_score'] = 2  # Default to medium risk
-    
-    # 4. Supply type encoding
-    if 'tender_supplytype' in df.columns:
-        supply_type_mapping = {
-            'SUPPLIES': 1,
-            'SERVICES': 2,
-            'WORKS': 3
+        
+        # High-risk procedure flag
+        df['high_risk_procedure'] = np.where(
+            df['procedure_risk_score'] >= 3,
+            1, 0
+        )
+
+    # 4. Buyer-Bidder relationship features
+    if 'bidder_id' in df.columns and 'buyer_id' in df.columns:
+        # For API calls, we don't have the full dataset to calculate frequencies
+        # Instead, we'll set a default value and flag
+        df['buyer_bidder_frequency'] = 1  # Default to 1 (first occurrence)
+        df['frequent_relationship'] = 0  # Default to not frequent
+        
+        # These will be updated later if we have historical data
+
+    # 5. Combined risk indicators
+    # Create a composite risk indicator based on multiple risk factors
+    risk_columns = []
+
+    if 'single_bidder' in df.columns:
+        risk_columns.append('single_bidder')
+        
+    if 'high_risk_procedure' in df.columns:
+        risk_columns.append('high_risk_procedure')
+        
+    if 'extreme_price_deviation' in df.columns:
+        risk_columns.append('extreme_price_deviation')
+        
+    if 'cri' in df.columns:
+        risk_columns.append('cri')
+
+    if 'frequent_relationship' in df.columns:
+        risk_columns.append('frequent_relationship')
+
+    if risk_columns:
+        # Count how many risk factors are present
+        df['risk_factor_count'] = df[risk_columns].sum(axis=1)
+        
+        # Calculate weighted composite risk
+        weights = {
+            'single_bidder': 0.25,
+            'high_risk_procedure': 0.20,
+            'extreme_price_deviation': 0.25,
+            'cri': 0.20,
+            'frequent_relationship': 0.10
         }
-        df['supply_type_encoded'] = df['tender_supplytype'].map(supply_type_mapping)
-        df['supply_type_encoded'] = df['supply_type_encoded'].fillna(1)
-    else:
-        # Add supply_type_encoded if it's a required feature
-        if 'supply_type_encoded' in features:
-            if 'supply_type_encoded' in FEATURE_STATS:
-                df['supply_type_encoded'] = FEATURE_STATS['supply_type_encoded']['median']
-            else:
-                df['supply_type_encoded'] = 1  # Default to supplies
-    
-    # 5. Year normalization (if available)
-    if 'tender_year' in df.columns:
-        # Use fixed min/max from training data
-        min_year = 2006  # Adjust based on your training data
-        max_year = 2023  # Adjust based on your training data
-        df['year_normalized'] = (df['tender_year'] - min_year) / (max_year - min_year)
-    else:
-        # Add year_normalized if it's a required feature
-        if 'year_normalized' in features:
-            if 'year_normalized' in FEATURE_STATS:
-                df['year_normalized'] = FEATURE_STATS['year_normalized']['median']
-            else:
-                df['year_normalized'] = 0.5  # Default to middle of range
-    
-    # 6. Text-based features
-    if 'tender_description' in df.columns:
-        # Calculate description length
-        df['tender_description_length'] = df['tender_description'].fillna('').apply(len)
-        # Log transform
-        df['tender_description_length_log'] = np.log1p(df['tender_description_length'])
-    else:
-        # Add text feature if it's required
-        if 'tender_description_length_log' in features:
-            if 'tender_description_length_log' in FEATURE_STATS:
-                df['tender_description_length_log'] = FEATURE_STATS['tender_description_length_log']['median']
-            else:
-                df['tender_description_length_log'] = 0.0  # Default
-    
-    if 'lot_description' in df.columns:
-        # Calculate description length
-        df['lot_description_length'] = df['lot_description'].fillna('').apply(len)
-        # Log transform
-        df['lot_description_length_log'] = np.log1p(df['lot_description_length'])
-    else:
-        # Add text feature if it's required
-        if 'lot_description_length_log' in features:
-            if 'lot_description_length_log' in FEATURE_STATS:
-                df['lot_description_length_log'] = FEATURE_STATS['lot_description_length_log']['median']
-            else:
-                df['lot_description_length_log'] = 0.0  # Default
-    
-    # 7. Filter features (boolean flags)
-    filter_features = ['filter_bidder', 'filter_year', 'filter_losingbids']
-    for feature in filter_features:
-        if feature in features and feature not in df.columns:
-            if feature in FEATURE_STATS:
-                df[feature] = int(FEATURE_STATS[feature]['median'])
-            else:
-                df[feature] = 0  # Default for filter features
-    
-    # 8. Corruption risk indicators
-    corruption_features = ['corr_nocft', 'corr_proc', 'cri']
-    for feature in corruption_features:
-        if feature in features and feature not in df.columns:
-            if feature in FEATURE_STATS:
-                df[feature] = FEATURE_STATS[feature]['median']
-            else:
-                df[feature] = 0.0  # Default for corruption indicators
+        
+        # Initialize composite risk with zeros
+        df['composite_risk'] = 0.0
+        
+        # Add weighted risk factors
+        for col in risk_columns:
+            if col in weights:
+                if col == 'cri':  # CRI is already on a 0-1 scale
+                    df['composite_risk'] += df[col].fillna(0) * weights[col]
+                else:
+                    df['composite_risk'] += df[col] * weights[col]
     
     return df
 
 def detect_anomalies(data: pd.DataFrame) -> pd.DataFrame:
-    """Detect anomalies in procurement data"""
-    global model, scaler, features, GLOBAL_MIN_SCORE, GLOBAL_MAX_SCORE, FEATURE_STATS
+    """Detect anomalies using the ensemble model"""
+    global iso_forest, lof, ocsvm, dbscan, model_scaler, model_features, ensemble_weights, anomaly_threshold
     
-    if model is None or scaler is None or features is None:
-        raise HTTPException(status_code=500, detail="Model not loaded")
+    # Check if models are loaded
+    if iso_forest is None or lof is None or ocsvm is None or model_scaler is None or model_features is None:
+        raise HTTPException(status_code=500, detail="Models not loaded")
     
-    # Engineer features to match training data
+    # Engineer features
     data = engineer_features(data)
     
     # Check which features are available in the input data
-    available_features = [f for f in features if f in data.columns]
-    missing_features = [f for f in features if f not in data.columns]
+    available_features = [f for f in model_features if f in data.columns]
+    missing_features = [f for f in model_features if f not in data.columns]
     
     # Prepare the data
     X = data[available_features].copy() if available_features else pd.DataFrame(index=data.index)
     
-    # Fill missing values with statistics from training data when possible
+    # Fill missing values
     for col in X.columns:
         if X[col].isnull().sum() > 0:
-            if col in FEATURE_STATS:
-                X[col] = X[col].fillna(FEATURE_STATS[col]['median'])
-            else:
-                X[col] = X[col].fillna(X[col].median() if len(X[col].dropna()) > 0 else 0)
+            X[col] = X[col].fillna(X[col].median() if len(X[col].dropna()) > 0 else 0)
     
-    # Create dummy columns for missing features with appropriate defaults from training data
+    # Create dummy columns for missing features with appropriate defaults
     for col in missing_features:
-        if col in FEATURE_STATS:
-            X[col] = FEATURE_STATS[col]['median']
+        # Fallback defaults based on feature name patterns
+        if 'single_bidder' in col or 'low_competition' in col or 'high_competition' in col:
+            X[col] = 0  # Default for competition flags
+        elif 'price_ratio' in col:
+            X[col] = 1.0  # Default price ratio (equal to estimate)
+        elif 'price_diff_percentage' in col:
+            X[col] = 0.0  # Default no difference
+        elif 'extreme_price_deviation' in col or 'suspiciously_close_estimate' in col:
+            X[col] = 0  # Default for price deviation flags
+        elif 'bidder_count_risk' in col:
+            X[col] = 0.5  # Default medium risk
+        elif 'procedure_risk_score' in col:
+            X[col] = 2.0  # Default medium risk
+        elif 'high_risk_procedure' in col:
+            X[col] = 0  # Default not high risk
+        elif 'buyer_bidder_frequency' in col:
+            X[col] = 1  # Default first occurrence
+        elif 'frequent_relationship' in col:
+            X[col] = 0  # Default not frequent
+        elif 'risk_factor_count' in col:
+            X[col] = 0  # Default no risk factors
+        elif 'composite_risk' in col:
+            X[col] = 0.0  # Default no composite risk
+        elif 'corr_' in col or col == 'cri':
+            X[col] = 0.0  # Default for corruption indicators
         else:
-            # Fallback defaults based on feature name patterns
-            if 'filter_' in col or col.startswith('is_'):
-                X[col] = 0  # Boolean defaults
-            elif 'corr_' in col or col == 'cri':
-                X[col] = 0.0  # Corruption risk defaults
-            elif 'risk_score' in col:
-                X[col] = 2.0  # Medium risk default
-            elif 'normalized' in col:
-                X[col] = 0.5  # Normalized value default
-            elif 'encoded' in col:
-                X[col] = 1  # Encoded category default
-            elif 'log' in col:
-                X[col] = 0.0  # Log transform default
-            elif 'count' in col:
-                X[col] = 1  # Count default
-            else:
-                X[col] = 0  # Generic default
+            X[col] = 0  # Generic default
     
     # Reorder columns to match the training data
-    X = X[features]
+    X = X[model_features]
     
     # Scale the features
-    X_scaled = scaler.transform(X)
+    X_scaled = model_scaler.transform(X)
     
-    # Predict anomalies
-    y_pred = model.predict(X_scaled)
-    scores = model.decision_function(X_scaled)
+    # Predict anomalies using each model
+    iso_scores = -iso_forest.decision_function(X_scaled)  # Negative so higher = more anomalous
+    lof_scores = -lof.decision_function(X_scaled)  # Negative so higher = more anomalous
+    ocsvm_scores = -ocsvm.decision_function(X_scaled)  # Negative so higher = more anomalous
     
-    # Add raw results to the input data
-    data['anomaly'] = np.where(y_pred == -1, 1, 0)  # 1 for anomaly, 0 for normal
-    data['raw_anomaly_score'] = -scores  # Store raw scores (higher = more anomalous)
+    # DBSCAN is not used for prediction, set default scores
+    dbscan_scores = np.zeros(len(X_scaled))
     
-    # Rescale anomaly scores to [0,1] range using MinMaxScaler
-    # First, reshape for sklearn's 2D input requirement
-    raw_scores = -scores.reshape(-1, 1)
+    # Normalize scores to [0,1] range
+    def normalize_scores(scores):
+        min_val = np.min(scores)
+        max_val = np.max(scores)
+        if max_val > min_val:
+            return (scores - min_val) / (max_val - min_val)
+        else:
+            return np.zeros_like(scores)
     
-    # Apply MinMaxScaler for [0,1] range
-    from sklearn.preprocessing import MinMaxScaler
-    score_scaler = MinMaxScaler(feature_range=(0, 1))
-    scaled_scores = score_scaler.fit_transform(raw_scores).flatten()
+    # Normalize each model's scores
+    iso_scores_norm = normalize_scores(iso_scores)
+    lof_scores_norm = normalize_scores(lof_scores)
+    ocsvm_scores_norm = normalize_scores(ocsvm_scores)
     
-    # Store the normalized anomaly scores
-    data['anomaly_score'] = scaled_scores
-    
-    # Create a composite risk score that incorporates domain knowledge:
-    # 1. Base: Anomaly score from model (0-1)
-    # 2. Bidder factor: Fewer bidders = higher risk
-    # 3. Price ratio deviation: Difference from expected price
-    
-    # Calculate bidder factor (inverse relationship with bid count)
-    if 'tender_recordedbidscount' in data.columns:
-        # Normalize bidder count: 1 bidder → 1.0, 10+ bidders → 0.1
-        data['bidder_factor'] = 1.0 / np.maximum(data['tender_recordedbidscount'], 1)
-        data['bidder_factor'] = np.minimum(data['bidder_factor'], 1.0)  # Cap at 1.0
-    else:
-        data['bidder_factor'] = 0.5  # Default if bidder count not available
-    
-    # Calculate price ratio deviation
-    if 'tender_finalprice' in data.columns and 'tender_estimatedprice' in data.columns:
-        # Calculate ratio of final price to estimated price
-        valid_prices = (data['tender_estimatedprice'] > 0) & (data['tender_finalprice'] > 0)
-        data['price_ratio'] = np.where(
-            valid_prices,
-            data['tender_finalprice'] / data['tender_estimatedprice'],
-            1.0  # Default to 1.0 (no deviation) if invalid prices
-        )
-        
-        # Calculate deviation from ideal ratio (1.0)
-        data['price_deviation'] = np.abs(data['price_ratio'] - 1.0)
-        
-        # Normalize price deviation: >100% deviation → 1.0, 0% deviation → 0.0
-        data['price_factor'] = np.minimum(data['price_deviation'], 1.0)
-    else:
-        data['price_factor'] = 0.5  # Default if price data not available
-    
-    # Calculate procedure risk factor
-    if 'procedure_risk_score' in data.columns:
-        # Normalize procedure risk: 4 (highest risk) → 1.0, 1 (lowest risk) → 0.25
-        data['procedure_factor'] = data['procedure_risk_score'] / 4.0
-    else:
-        data['procedure_factor'] = 0.5  # Default if procedure risk not available
-    
-    # Combine factors into composite risk score (0-100 scale)
-    # Weight distribution: anomaly score (50%), bidder factor (20%), price factor (20%), procedure factor (10%)
-    data['risk_score'] = 100 * (
-        0.5 * data['anomaly_score'] +
-        0.2 * data['bidder_factor'] +
-        0.2 * data['price_factor'] +
-        0.1 * data['procedure_factor']
+    # Calculate ensemble scores
+    ensemble_scores = (
+        iso_scores_norm * ensemble_weights['isolation_forest'] +
+        lof_scores_norm * ensemble_weights['lof'] +
+        ocsvm_scores_norm * ensemble_weights['ocsvm']
+        # DBSCAN is not used for prediction
     )
     
-    # Add risk level with adjusted thresholds for better distribution
+    # Add scores to dataframe
+    data['isolation_forest_score'] = iso_scores_norm
+    data['lof_score'] = lof_scores_norm
+    data['ocsvm_score'] = ocsvm_scores_norm
+    data['dbscan_score'] = dbscan_scores  # Default scores
+    data['ensemble_anomaly_score'] = ensemble_scores
+    
+    # Initialize risk factors list for each record
+    data['risk_factors'] = [[] for _ in range(len(data))]
+    
+    # Identify domain-specific risk factors first (will be populated later in the code)
+    domain_risk_factors_count = np.zeros(len(data))
+    
+    # Determine anomalies based on ensemble score threshold
+    data['ensemble_anomaly'] = np.where(ensemble_scores >= anomaly_threshold, 1, 0)
+    
+    # Calculate risk score (0-100 scale)
+    # Base score from ensemble models (50% weight)
+    model_score_component = ensemble_scores * 50
+    
+    # Count how many models flagged the case as anomalous
+    data['models_agreement'] = (
+        (iso_scores_norm > anomaly_threshold).astype(int) + 
+        (lof_scores_norm > anomaly_threshold).astype(int) + 
+        (ocsvm_scores_norm > anomaly_threshold).astype(int)
+    )
+    
+    # Identify triggered risk factors
+    risk_factor_mapping = {
+        'single_bidder': 'single_bidder',
+        'high_risk_procedure': 'negotiated_procedure',
+        'extreme_price_deviation': 'price_deviation',
+        'suspiciously_close_estimate': 'suspicious_estimate_match',
+        'frequent_relationship': 'frequent_buyer_bidder_pair',
+        'low_competition': 'low_competition'
+    }
+    
+    # Add corruption risk indicators if available
+    corruption_indicators = {
+        'corr_singleb': 'corruption_single_bidding',
+        'corr_proc': 'corruption_procedure',
+        'corr_nocft': 'corruption_no_call_for_tender',
+        'corr_subm': 'corruption_submission_period',
+        'corr_decp': 'corruption_decision_period',
+        'corr_tax_haven': 'corruption_tax_haven'
+    }
+    
+    # Add price-related factors
+    price_factors = [
+        ('price_ratio', 'over_budget', lambda x: x > 1.1),  # 10% over budget
+        ('price_ratio', 'under_budget', lambda x: x < 0.9)   # 10% under budget
+    ]
+    
+    # Check each risk factor
+    for col, name in risk_factor_mapping.items():
+        if col in data.columns:
+            for i, val in enumerate(data[col]):
+                if val == 1 or (isinstance(val, (int, float)) and val > 0.5):
+                    data['risk_factors'][i].append(name)
+                    domain_risk_factors_count[i] += 1
+    
+    # Check corruption indicators
+    for col, name in corruption_indicators.items():
+        if col in data.columns:
+            for i, val in enumerate(data[col]):
+                if isinstance(val, (int, float)) and val > 0.5:
+                    data['risk_factors'][i].append(name)
+                    domain_risk_factors_count[i] += 1
+    
+    # Check price factors
+    for col, name, condition in price_factors:
+        if col in data.columns:
+            for i, val in enumerate(data[col]):
+                if isinstance(val, (int, float)) and condition(val):
+                    data['risk_factors'][i].append(name)
+                    domain_risk_factors_count[i] += 1
+    
+    # Calculate composite risk from domain factors (0-1 scale)
+    composite_risk = np.minimum(domain_risk_factors_count / 3.0, 1.0)
+    data['composite_risk'] = composite_risk
+    
+    # Update risk score to include both ML models and domain heuristics
+    # 50% weight to ML models, 50% weight to domain heuristics
+    data['risk_score'] = model_score_component + (composite_risk * 50)
+    
+    # Update anomaly flag to consider both ML and domain rules
+    # A record is anomalous if either ML models or domain rules flag it
+    data['anomaly'] = np.where(
+        (data['ensemble_anomaly'] == 1) | (domain_risk_factors_count > 0), 
+        True, False
+    )
+    
+    # Add model-based risk factors
+    for i in range(len(data)):
+        # If ensemble score is high enough for anomaly
+        if data['ensemble_anomaly'].iloc[i] == 1:
+            data['risk_factors'][i].append('model_ensemble_anomaly')
+        
+        # If multiple models agree
+        if data['models_agreement'].iloc[i] >= 2:
+            data['risk_factors'][i].append('multiple_models_agreement')
+    
+    # Update risk_factor_count to match the length of risk_factors list
+    data['risk_factor_count'] = [len(factors) for factors in data['risk_factors']]
+    
+    # Add risk level
     data['risk_level'] = pd.cut(
-        data['risk_score'], 
-        bins=[0, 20, 40, 70, 100],  # Adjusted thresholds for better distribution
+        data['risk_score'],
+        bins=[0, 20, 40, 70, 100],
         labels=['Low', 'Medium', 'High', 'Very High'],
         include_lowest=True
     )
     
-    # Add enhanced debugging info
+    # Add debugging info
     data['_debug_features_available'] = len(available_features)
     data['_debug_features_missing'] = len(missing_features)
     data['_debug_missing_feature_names'] = str(missing_features)
-    data['_debug_available_feature_names'] = str(available_features)
-    data['_debug_raw_anomaly_score'] = data['raw_anomaly_score']  # Original model scores
-    data['_debug_normalized_anomaly_score'] = data['anomaly_score']  # Normalized [0,1]
-    data['_debug_bidder_factor'] = data['bidder_factor']
-    data['_debug_price_factor'] = data['price_factor']
-    data['_debug_procedure_factor'] = data['procedure_factor']
-    data['_debug_anomaly_score_range'] = f"{data['anomaly_score'].min():.6f} to {data['anomaly_score'].max():.6f}"
-    data['_debug_global_score_range'] = f"{GLOBAL_MIN_SCORE:.6f} to {GLOBAL_MAX_SCORE:.6f}"
+    data['_debug_price_deviation'] = data['price_ratio'] if 'price_ratio' in data.columns else None
+    data['_debug_bidder_count_risk'] = data['bidder_count_risk'] if 'bidder_count_risk' in data.columns else None
+    data['_debug_procedure_risk'] = data['procedure_risk_score'] if 'procedure_risk_score' in data.columns else None
+    data['_debug_frequent_relationship'] = data['frequent_relationship'] if 'frequent_relationship' in data.columns else None
+    data['_debug_models_agreement'] = data['models_agreement']
     
     return data
 
-class AnomalyResultWithDebug(AnomalyResult):
-    """Schema for anomaly detection result with debug info"""
-    _debug_features_available: Optional[int] = None
-    _debug_features_missing: Optional[int] = None
-    _debug_missing_feature_names: Optional[str] = None
-
 @app.post("/detect")
-async def detect_anomalies_endpoint(data: ProcurementData, include_debug: bool = False):
+async def detect_anomalies_endpoint(data: ProcurementData, include_debug: bool = Query(False, description="Include debugging information in the response")):
     """
-    Detect anomalies in procurement data
+    Detect anomalies in procurement data using the ensemble model
     
     Returns anomaly detection results for each record
-    
-    Parameters:
-    - include_debug: Set to true to include debugging information in response
     """
     try:
         # Convert input data to DataFrame
@@ -416,25 +476,32 @@ async def detect_anomalies_endpoint(data: ProcurementData, include_debug: bool =
         response = []
         for _, row in results.iterrows():
             result = {
-                'anomaly': bool(row['anomaly'] == 1),
-                'anomaly_score': float(row['anomaly_score']),
-                'raw_anomaly_score': float(row['raw_anomaly_score']),
+                'tender_id': row.get('tender_id', None),
+                'anomaly': bool(row['anomaly']),
                 'risk_score': float(row['risk_score']),
                 'risk_level': str(row['risk_level']),
-                'bidder_factor': float(row['bidder_factor']),
-                'price_factor': float(row['price_factor']),
-                'procedure_factor': float(row['procedure_factor'])
+                'isolation_forest_score': float(row['isolation_forest_score']),
+                'lof_score': float(row['lof_score']),
+                'ocsvm_score': float(row['ocsvm_score']),
+                'dbscan_score': float(row['dbscan_score']),
+                'ensemble_anomaly_score': float(row['ensemble_anomaly_score']),
+                'risk_factors': row['risk_factors'],  # Include the list of triggered risk factors
+                'risk_factor_count': int(row['risk_factor_count'])
             }
             
-            # Add tender_id if available
-            if 'tender_id' in row and not pd.isna(row['tender_id']):
-                result['tender_id'] = row['tender_id']
+            # Add composite risk if available
+            if 'composite_risk' in row:
+                result['composite_risk'] = float(row['composite_risk'])
             
             # Add debug info if requested
             if include_debug:
                 result['_debug_features_available'] = int(row['_debug_features_available'])
                 result['_debug_features_missing'] = int(row['_debug_features_missing'])
                 result['_debug_missing_feature_names'] = str(row['_debug_missing_feature_names'])
+                result['_debug_price_deviation'] = float(row['_debug_price_deviation']) if pd.notna(row['_debug_price_deviation']) else None
+                result['_debug_bidder_count_risk'] = float(row['_debug_bidder_count_risk']) if pd.notna(row['_debug_bidder_count_risk']) else None
+                result['_debug_procedure_risk'] = float(row['_debug_procedure_risk']) if pd.notna(row['_debug_procedure_risk']) else None
+                result['_debug_models_agreement'] = int(row['_debug_models_agreement'])
             
             response.append(result)
         
@@ -444,14 +511,11 @@ async def detect_anomalies_endpoint(data: ProcurementData, include_debug: bool =
         raise HTTPException(status_code=500, detail=f"Error processing request: {str(e)}")
 
 @app.post("/upload")
-async def upload_file(file: UploadFile = File(...), include_debug: bool = False):
+async def upload_file(file: UploadFile = File(...), include_debug: bool = Query(False, description="Include debugging information in the response")):
     """
     Upload a CSV file with procurement data for anomaly detection
     
     Returns anomaly detection results for each record in the file
-    
-    Parameters:
-    - include_debug: Set to true to include debugging information in response
     """
     if not file.filename.endswith('.csv'):
         raise HTTPException(status_code=400, detail="Only CSV files are supported")
@@ -470,6 +534,18 @@ async def upload_file(file: UploadFile = File(...), include_debug: bool = False)
         # Prepare summary response
         anomaly_count = results['anomaly'].sum()
         
+        # Count occurrences of each risk factor
+        risk_factor_counts = {}
+        for risk_factors_list in results['risk_factors']:
+            for factor in risk_factors_list:
+                if factor in risk_factor_counts:
+                    risk_factor_counts[factor] += 1
+                else:
+                    risk_factor_counts[factor] = 1
+        
+        # Sort risk factors by frequency
+        sorted_risk_factors = sorted(risk_factor_counts.items(), key=lambda x: x[1], reverse=True)
+        
         summary = {
             'total_records': len(results),
             'anomaly_count': int(anomaly_count),
@@ -482,6 +558,7 @@ async def upload_file(file: UploadFile = File(...), include_debug: bool = False)
                 'High': int((results['risk_level'] == 'High').sum()),
                 'Very High': int((results['risk_level'] == 'Very High').sum())
             },
+            'risk_factor_summary': {factor: count for factor, count in sorted_risk_factors},
             'high_risk_records': []
         }
         
@@ -491,20 +568,19 @@ async def upload_file(file: UploadFile = File(...), include_debug: bool = False)
                 'features_available': int(results['_debug_features_available'].iloc[0]),
                 'features_missing': int(results['_debug_features_missing'].iloc[0]),
                 'missing_feature_names': str(results['_debug_missing_feature_names'].iloc[0]),
-                'global_min_score': float(GLOBAL_MIN_SCORE) if GLOBAL_MIN_SCORE is not None else None,
-                'global_max_score': float(GLOBAL_MAX_SCORE) if GLOBAL_MAX_SCORE is not None else None,
-                'batch_min_score': float(results['anomaly_score'].min()),
-                'batch_max_score': float(results['anomaly_score'].max())
+                'anomaly_threshold': float(anomaly_threshold)
             }
         
         # Add top 10 high risk records
-        high_risk = results[results['risk_score'] > 75].head(10)
+        high_risk = results[results['risk_score'] > 70].head(10)
         for _, row in high_risk.iterrows():
             record = {
                 'tender_id': row.get('tender_id', 'N/A'),
                 'risk_score': float(row['risk_score']),
-                'anomaly_score': float(row['anomaly_score']),
-                'risk_level': str(row['risk_level'])
+                'risk_level': str(row['risk_level']),
+                'ensemble_anomaly_score': float(row['ensemble_anomaly_score']),
+                'models_agreement': int(row['models_agreement']),
+                'risk_factors': row['risk_factors']  # Include the list of triggered risk factors
             }
             
             # Add key fields if available
@@ -522,7 +598,7 @@ async def upload_file(file: UploadFile = File(...), include_debug: bool = False)
 @app.get("/health")
 async def health_check():
     """Health check endpoint"""
-    if model is None or scaler is None or features is None:
+    if iso_forest is None or lof is None or ocsvm is None or model_scaler is None or model_features is None:
         return {"status": "error", "message": "Model not loaded"}
     return {"status": "ok", "message": "Service is running"}
 
