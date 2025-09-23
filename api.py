@@ -26,6 +26,16 @@ model_features = None
 ensemble_weights = None
 anomaly_threshold = None
 
+# Default combination weights (can be overridden by ensemble_weights.json)
+DEFAULT_MODEL_WEIGHTS = {
+    'isolation_forest': 1/3,
+    'lof': 1/3,
+    'ocsvm': 1/3
+}
+DEFAULT_W_M = 0.45  # Weight for model ensemble in final risk
+DEFAULT_W_D = 0.55  # Weight for domain heuristics in final risk
+DEFAULT_NEUTRAL_CUTOFF = 0.55  # Treat scores at or below this as neutral
+
 class ProcurementRecord(BaseModel):
     """Schema for a single procurement record"""
     tender_id: Optional[str] = None
@@ -110,7 +120,12 @@ async def load_models():
     # Load sample data to determine anomaly threshold
     if os.path.exists('output/anomaly_results.csv'):
         sample_data = pd.read_csv('output/anomaly_results.csv', usecols=['ensemble_anomaly_score'])
-        anomaly_threshold = np.percentile(sample_data['ensemble_anomaly_score'], 95)
+        # Allow configuration of anomaly percentile via weights file, default 95
+        anomaly_percentile = 95
+        if isinstance(ensemble_weights, dict):
+            anomaly_percentile = float(ensemble_weights.get('anomaly_percentile', 95))
+            anomaly_percentile = max(90.0, min(99.9, anomaly_percentile))
+        anomaly_threshold = np.percentile(sample_data['ensemble_anomaly_score'], anomaly_percentile)
     else:
         anomaly_threshold = 0.8  # Default if no sample data available
     
@@ -308,26 +323,90 @@ def detect_anomalies(data: pd.DataFrame) -> pd.DataFrame:
     # DBSCAN is not used for prediction, set default scores
     dbscan_scores = np.zeros(len(X_scaled))
     
-    # Normalize scores to [0,1] range
-    def normalize_scores(scores):
-        min_val = np.min(scores)
-        max_val = np.max(scores)
-        if max_val > min_val:
-            return (scores - min_val) / (max_val - min_val)
-        else:
-            return np.zeros_like(scores)
-    
-    # Normalize each model's scores
-    iso_scores_norm = normalize_scores(iso_scores)
-    lof_scores_norm = normalize_scores(lof_scores)
-    ocsvm_scores_norm = normalize_scores(ocsvm_scores)
-    
-    # Calculate ensemble scores
+    # Rank/ECDF normalization to [0,1]
+    def ecdf_normalize(scores: np.ndarray) -> np.ndarray:
+        n = len(scores)
+        if n == 0:
+            return scores
+        ranks = pd.Series(scores).rank(method='average').to_numpy()
+        if n == 1:
+            # With a single record, return neutral 0.5 rather than 0
+            return np.full_like(scores, 0.5, dtype=float)
+        return (ranks - 1) / (n - 1)
+
+    iso_scores_norm = ecdf_normalize(iso_scores)
+    lof_scores_norm = ecdf_normalize(lof_scores)
+    ocsvm_scores_norm = ecdf_normalize(ocsvm_scores)
+
+    # Base weights from config or defaults
+    base_weights = {
+        'isolation_forest': ensemble_weights.get('isolation_forest', DEFAULT_MODEL_WEIGHTS['isolation_forest']) if isinstance(ensemble_weights, dict) else DEFAULT_MODEL_WEIGHTS['isolation_forest'],
+        'lof': ensemble_weights.get('lof', DEFAULT_MODEL_WEIGHTS['lof']) if isinstance(ensemble_weights, dict) else DEFAULT_MODEL_WEIGHTS['lof'],
+        'ocsvm': ensemble_weights.get('ocsvm', DEFAULT_MODEL_WEIGHTS['ocsvm']) if isinstance(ensemble_weights, dict) else DEFAULT_MODEL_WEIGHTS['ocsvm']
+    }
+
+    # Optional stability-based reweighting using bootstrap rank-correlation
+    def compute_stability_weights(arrays: Dict[str, np.ndarray], num_bootstrap: int = 20, random_state: int = 42) -> Dict[str, float]:
+        rng = np.random.default_rng(random_state)
+        keys = list(arrays.keys())
+        n = len(next(iter(arrays.values())))
+        if n < 3:
+            # Not enough data to assess stability
+            return {k: 1.0 / len(keys) for k in keys}
+        # Pre-rank once to reduce scale effects
+        ranked = {k: ecdf_normalize(arrays[k]) for k in keys}
+        corr_sum = {k: 0.0 for k in keys}
+        samples = min(num_bootstrap, max(5, num_bootstrap))
+        for _ in range(samples):
+            idx = rng.integers(0, n, n)
+            for k in keys:
+                others = [rk for j, (kk, rk) in enumerate(ranked.items()) if kk != k]
+                if not others:
+                    continue
+                # Agreement with the average of other models on this bootstrap
+                avg_others = np.mean([o[idx] for o in others], axis=0)
+                # Spearman via ranking both sides
+                s1 = pd.Series(ranked[k][idx]).rank(method='average').to_numpy()
+                s2 = pd.Series(avg_others).rank(method='average').to_numpy()
+                # Kendall or Spearman approximation: use Spearman
+                if np.std(s1) == 0 or np.std(s2) == 0:
+                    rho = 0.0
+                else:
+                    rho = np.corrcoef(s1, s2)[0, 1]
+                corr_sum[k] += max(0.0, float(rho))
+        # Convert to weights with floor to avoid collapse
+        eps = 1e-3
+        raw = {k: corr_sum[k] + eps for k in keys}
+        total = sum(raw.values())
+        if total == 0:
+            return {k: 1.0 / len(keys) for k in keys}
+        weights = {k: raw[k] / total for k in keys}
+        # Apply min cap per model and renormalize
+        min_cap = 0.15
+        capped = {k: max(min_cap, v) for k, v in weights.items()}
+        cap_total = sum(capped.values())
+        return {k: v / cap_total for k, v in capped.items()}
+
+    use_stability = bool(ensemble_weights.get('use_stability_weights', True)) if isinstance(ensemble_weights, dict) else True
+    if use_stability:
+        stability_weights = compute_stability_weights({
+            'isolation_forest': iso_scores_norm,
+            'lof': lof_scores_norm,
+            'ocsvm': ocsvm_scores_norm
+        })
+        # Blend base and stability weights (50/50)
+        blended = {k: 0.5 * base_weights[k] + 0.5 * stability_weights[k] for k in base_weights.keys()}
+        norm = sum(blended.values()) or 1.0
+        model_weights = {k: blended[k] / norm for k in blended.keys()}
+    else:
+        norm = sum(base_weights.values()) or 1.0
+        model_weights = {k: base_weights[k] / norm for k in base_weights.keys()}
+
+    # Calculate ensemble scores (rank-normalized, weighted)
     ensemble_scores = (
-        iso_scores_norm * ensemble_weights['isolation_forest'] +
-        lof_scores_norm * ensemble_weights['lof'] +
-        ocsvm_scores_norm * ensemble_weights['ocsvm']
-        # DBSCAN is not used for prediction
+        iso_scores_norm * model_weights['isolation_forest'] +
+        lof_scores_norm * model_weights['lof'] +
+        ocsvm_scores_norm * model_weights['ocsvm']
     )
     
     # Add scores to dataframe
@@ -343,18 +422,27 @@ def detect_anomalies(data: pd.DataFrame) -> pd.DataFrame:
     # Identify domain-specific risk factors first (will be populated later in the code)
     domain_risk_factors_count = np.zeros(len(data))
     
-    # Determine anomalies based on ensemble score threshold
-    data['ensemble_anomaly'] = np.where(ensemble_scores >= anomaly_threshold, 1, 0)
+    # Determine anomalies based on ensemble score threshold (strictly greater to avoid neutral=0.5 inflations)
+    data['ensemble_anomaly'] = np.where(ensemble_scores > anomaly_threshold, 1, 0)
     
-    # Calculate risk score (0-100 scale)
-    # Base score from ensemble models (50% weight)
-    model_score_component = ensemble_scores * 50
+    # Calculate risk score (0-100) using configurable model vs heuristic weights
+    w_m = float(ensemble_weights.get('w_m', DEFAULT_W_M)) if isinstance(ensemble_weights, dict) else DEFAULT_W_M
+    w_d = float(ensemble_weights.get('w_d', DEFAULT_W_D)) if isinstance(ensemble_weights, dict) else DEFAULT_W_D
+    # Renormalize if user provided non-summing weights
+    w_total = w_m + w_d
+    if w_total <= 0:
+        w_m, w_d = DEFAULT_W_M, DEFAULT_W_D
+        w_total = w_m + w_d
+    w_m /= w_total
+    w_d /= w_total
     
     # Count how many models flagged the case as anomalous
+    # Count models that are meaningfully high; treat 0.5 as neutral
+    neutral_cutoff = float(ensemble_weights.get('neutral_cutoff', DEFAULT_NEUTRAL_CUTOFF)) if isinstance(ensemble_weights, dict) else DEFAULT_NEUTRAL_CUTOFF
     data['models_agreement'] = (
-        (iso_scores_norm > anomaly_threshold).astype(int) + 
-        (lof_scores_norm > anomaly_threshold).astype(int) + 
-        (ocsvm_scores_norm > anomaly_threshold).astype(int)
+        (iso_scores_norm > neutral_cutoff).astype(int) + 
+        (lof_scores_norm > neutral_cutoff).astype(int) + 
+        (ocsvm_scores_norm > neutral_cutoff).astype(int)
     )
     
     # Identify triggered risk factors
@@ -411,9 +499,8 @@ def detect_anomalies(data: pd.DataFrame) -> pd.DataFrame:
     composite_risk = np.minimum(domain_risk_factors_count / 3.0, 1.0)
     data['composite_risk'] = composite_risk
     
-    # Update risk score to include both ML models and domain heuristics
-    # 50% weight to ML models, 50% weight to domain heuristics
-    data['risk_score'] = model_score_component + (composite_risk * 50)
+    # Final risk score using w_m and w_d
+    data['risk_score'] = 100.0 * (w_m * ensemble_scores + w_d * composite_risk)
     
     # Update anomaly flag to consider both ML and domain rules
     # A record is anomalous if either ML models or domain rules flag it
@@ -452,6 +539,12 @@ def detect_anomalies(data: pd.DataFrame) -> pd.DataFrame:
     data['_debug_procedure_risk'] = data['procedure_risk_score'] if 'procedure_risk_score' in data.columns else None
     data['_debug_frequent_relationship'] = data['frequent_relationship'] if 'frequent_relationship' in data.columns else None
     data['_debug_models_agreement'] = data['models_agreement']
+    # Expose weights for transparency
+    data['_debug_model_weights_iso'] = model_weights['isolation_forest']
+    data['_debug_model_weights_lof'] = model_weights['lof']
+    data['_debug_model_weights_ocsvm'] = model_weights['ocsvm']
+    data['_debug_w_m'] = w_m
+    data['_debug_w_d'] = w_d
     
     return data
 

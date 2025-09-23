@@ -1,0 +1,6 @@
+tender_id,tender_title,tender_proceduretype,tender_finalprice,tender_estimatedprice,tender_recordedbidscount,buyer_id,bidder_id
+1001,Road Construction Project,OPEN,950000,1000000,10,B001,C001
+1002,IT Equipment Purchase,OPEN,500000,2000000,2,B002,C002
+1003,Bridge Renovation,RESTRICTED,3000000,2800000,6,B003,C003
+1004,School Furniture Supply,OPEN,150000,150000,1,B004,C004
+1005,Highway Expansion,OPEN,8000000,8000000,12,B005,C005

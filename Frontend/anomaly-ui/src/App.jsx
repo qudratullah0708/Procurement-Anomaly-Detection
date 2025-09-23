@@ -1,34 +1,32 @@
-import { useState } from 'react'
-import reactLogo from './assets/react.svg'
-import viteLogo from '/vite.svg'
+import { useEffect, useState } from 'react'
 import './App.css'
+import UploadView from './views/UploadView'
+import DetectView from './views/DetectView'
+import { getHealth } from './api'
 
 function App() {
-  const [count, setCount] = useState(0)
+  const [tab, setTab] = useState('upload')
+  const [health, setHealth] = useState(null)
+  const [healthError, setHealthError] = useState('')
+
+  useEffect(() => {
+    getHealth().then(setHealth).catch((e) => setHealthError(e.message))
+  }, [])
 
   return (
-    <>
-      <div>
-        <a href="https://vite.dev" target="_blank">
-          <img src={viteLogo} className="logo" alt="Vite logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
+    <div>
+      <h1>Procurement Anomaly Detection</h1>
+      <div style={{ marginBottom: 12 }}>
+        <button onClick={() => setTab('upload')} disabled={tab === 'upload'}>Upload CSV</button>
+        <button onClick={() => setTab('detect')} disabled={tab === 'detect'} style={{ marginLeft: 8 }}>JSON Detect</button>
       </div>
-      <h1>Vite + React</h1>
-      <div className="card">
-        <button onClick={() => setCount((count) => count + 1)}>
-          count is {count}
-        </button>
-        <p>
-          Edit <code>src/App.jsx</code> and save to test HMR
-        </p>
+
+      <div style={{ marginBottom: 12, color: health?.status === 'ok' ? '#4caf50' : 'salmon' }}>
+        {health ? `Backend: ${health.status}` : healthError ? `Backend error: ${healthError}` : 'Checking backend…'}
       </div>
-      <p className="read-the-docs">
-        Click on the Vite and React logos to learn more
-      </p>
-    </>
+
+      {tab === 'upload' ? <UploadView /> : <DetectView />}
+    </div>
   )
 }
 
