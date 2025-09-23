@@ -1,7 +1,7 @@
 # Ignore large data files that exceed GitHub's 100MB limit
 
-# AT_DIB_2023.csv
-output/*
+AT_DIB_2023.csv
+output/
 
 # Python
 __pycache__/
